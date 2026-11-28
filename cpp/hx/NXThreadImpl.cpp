@@ -10,7 +10,7 @@
 #if defined(HX_NX)
 
 // NXThreadImpl - Nintendo Switch tweak for libhxcpp's thread implementation.
-// Enabled with -D HXCPP_NX_THREAD_NO_FIX (see xml/nx-files.xml).
+// Define HXCPP_NX_THREAD_NO_FIX for the original behaviour.
 //
 // libhxcpp detaches every std::thread right after creating it, and detaches it
 // again when the ThreadImpl is finalised. On devkitA64 libsysbase ignores
