@@ -17,6 +17,23 @@
       <file name="${NX_LIB_DIR}/cpp/nx/NXSocketRuntime.cpp" if="nx"/>
       <file name="${NX_LIB_DIR}/cpp/nx/NXThreads.cpp" if="nx"/>
 
+      <!-- libhxcpp detaches every std::thread as soon as it is created, and
+            again when the ThreadImpl is finalised. devkitA64's libsysbase
+            ignores PTHREAD_CREATE_DETACHED and only pthread_join() frees the
+            stack, the handle and the __pthread_t, so a detached thread leaks
+            its stack until pthread_create() fails with "Could not create
+            thread". On Switch, thread_local destructors don't run when a
+            thread finishes, so the GC root is never removed and the
+            ThreadImpl is never collected. The override copies the original
+            file and patches the constructor (skip detach) and run()
+            (explicit GCRemoveRoot at the end). This is the default behaviour
+            on Switch; define HXCPP_NX_THREAD_NO_FIX to use the original
+            libhxcpp ThreadImpl and get the leak. -->
+      <section if="nx" unless="HXCPP_NX_THREAD_NO_FIX">
+         <file name="src/hx/thread/ThreadImpl.cpp" filterout="nx"/>
+         <file name="${NX_LIB_DIR}/cpp/hx/NXThreadImpl.cpp"/>
+      </section>
+
       <!-- libhxcpp would otherwise pick CountingSemaphore.unsupported.cpp,
             whose acquire()/release() throw "Unsupported platform". newlib and
             libnx provide POSIX semaphores through libsysbase, so swap only the

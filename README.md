@@ -16,9 +16,10 @@ HxNXRuntime adds the NX toolchain, the NX runtime sources and the socket lifecyc
 ## What it does
 
 - Installs the hxcpp toolchain for devkitA64 / libnx.
-- Replaces the host-specific runtime sources with NX implementations:
-  - `File`, `Sys`, `Process` and `Socket`
+- Replaces the host-specific runtime sources with NX implementations/fixes:
+  - Std: `File`, `Sys`, `Process` and `Socket`
   - `Date`
+  - Threads
   - SSL/mbedTLS, loading the console's root certificates
 - Owns the libnx socket lifecycle:
   - starts the default socket before Haxe runs, and
@@ -90,6 +91,8 @@ Just add the library:
 -cpp output
 ```
 
+But, this method is not recommended, it just create a `.a` library, which is not what you want, it's not a executable for the Switch.
+
 # What it does in detail
 
 HxNXRuntime's `extraParams.hxml` adds the NX configuration:
@@ -121,10 +124,36 @@ You do not need to call `socketInitializeDefault()` or `socketExit()` from Haxe.
 
 ## Threads
 
-Two Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
+Three Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
 
 - `xml/nx-files.xml` swaps the semaphore implementation inside hxcpp's `runtime` group. libhxcpp would otherwise pick `CountingSemaphore.unsupported.cpp` on Switch, whose `acquire()`/`release()` throw `"Unsupported platform"`; the override keeps hxcpp's thread file list and uses the POSIX one instead (newlib/libnx provide `sem_init`/`sem_wait`/`sem_post` through `libsysbase`).
-- `cpp/nx/NXThreads.cpp` supplies `__syscall_thread_detach`. DevKitA64's `libsysbase` implements `pthread_detach()` as a jump through that hook but does not install it, so `pthread_detach()` returns `ENOSYS`; libstdc++ turns that into a `std::system_error` from `std::thread::detach()`, and hxcpp always detaches. The no-op hook makes detach succeed, matching hxcpp 4.3.x behaviour on Switch.
+- `cpp/nx/NXThreads.cpp` supplies `__syscall_thread_detach`. DevKitA64's
+  `libsysbase` implements `pthread_detach()` as a jump through that hook but
+  does not install it, so `pthread_detach()` returns `ENOSYS` (88); libstdc++
+  turns that into a `std::system_error` from `std::thread::detach()`, and the
+  exception destroys the still-joinable `std::thread`, whose destructor calls
+  `std::terminate()`, which throws the `"<none>"` abort with no active exception. The
+  no-op hook makes `pthread_detach()` succeed without doing anything. This is
+  always needed: without it, creating a thread crashes immediately. With the
+  leak fix (default), `NXThreadImpl.cpp` never calls `detach()` because
+  `HX_WINDOWS` is defined, so the hook is a safety net; without the fix
+  (`HXCPP_NX_THREAD_NO_FIX`), libhxcpp calls `detach()` from `Thread.create()`
+  and `finalise()`, and the hook is required to prevent the crash.
+- **Thread memory leak fix** (default on Switch): On Switch, `thread_local` destructors are **not executed** when a thread finishes. The `ThreadInfoHolder` (which holds the GC root for the `ThreadImpl`) never runs its destructor, so the GC root is never removed, the `ThreadImpl` is never collected, `finalise()` never runs, and `pthread_join()` never frees the stack. A detached thread leaks ~128 KB of stack per finished thread, and after ~95 threads `pthread_create()` fails with `"Could not create thread"`.
+
+  The fix (`cpp/hx/NXThreadImpl.cpp`) replaces hxcpp's `ThreadImpl.cpp` by
+  default on Switch. It copies the original file and makes two changes:
+
+  1. `HX_WINDOWS` is defined so the `Native` constructor skips `thread.detach()`, keeping the thread joinable.
+  2. At the end of `run()`, the GC root is removed **explicitly** (`GCRemoveRoot` + `delete`) before the thread exits, so the `ThreadImpl` becomes garbage immediately and the finaliser can call `join()` to free the stack.
+
+  This replaces the original approach of relying on `thread_local` destructors, which do not run on Switch. The original `detach()` call in the constructor and the `detach()` call in `finalise()` are both replaced with `join()`, because `pthread_detach()` is `ENOSYS` on libnx and only `pthread_join()` releases the thread's resources.
+
+  To opt out and use the original libhxcpp behaviour (leaks memory):
+
+  ```xml
+  <haxedef name="HXCPP_NX_THREAD_NO_FIX" />
+  ```
 
 `NXThreads.h` is force-included by the toolchain and its static anchor keeps the archive member in the link, because the `libsysbase` reference is weak.
 
@@ -279,6 +308,7 @@ The project layout for details:
 | `xml/nx-files.xml` | Also selects hxcpp's POSIX semaphore implementation on Switch |
 | `cpp/nx/NXSocketRuntime.*` | Socket lifecycle and link anchor |
 | `cpp/nx/NXThreads.*` | `pthread_detach` hook and link anchor |
+| `cpp/hx/NXThreadImpl.cpp` | Thread leak fix: explicit GC root removal and `join()` in finaliser |
 | `cpp/nx/NXPerformance.*` | `nx_perf_*` implementation and stubs |
 | `cpp/nx/NXCrash.*` | Native Crash report handler |
 | `cpp/nx/NXScreen.*` | Framebuffer text renderer shared by the crash and applet screens |
@@ -311,6 +341,7 @@ HaxeNXCompiler 4.0.0+ checks the required libraries before compiling and prints 
 ```
 haxelib dev hx-nx-runtime /path/to/HxNXRuntime
 ``` 
+
 or:
 
 ```
