@@ -1,7 +1,7 @@
 <h1 align="center">HxNXRuntime</h1>
 <h2 align="center">A Nintendo Switch target for libhxcpp</h2>
 
-So, forking hxcpp every time it's a lot of work for me... Why not find a way to compile the Switch with HXCPP without modifying HXCPP?
+So, forking HXCPP every time it's a lot of work for me... Why not find a way to compile the Switch with HXCPP without modifying HXCPP?
 
 This is HxNXRuntime, a Nintendo Switch runtime support for [libhxcpp](https://github.com/openfl/libhxcpp), injected into the build **without forking hxcpp**.
 
@@ -98,17 +98,15 @@ But, this method is not recommended, it just create a `.a` library, which is not
 HxNXRuntime's `extraParams.hxml` adds the NX configuration:
 
 ```hxml
--D nx
--D toolchain=nx
--D BINDIR=Switch
---macro nx.CrashDefines.init()
---macro nx.Build.init()
+--macro nx.Preflight.init() // Checks for devkitA64 and libnx
+-D nx                       // Define an (internal) target flag
+-D HX_NX                    // Define an target flag
+-D toolchain=nx             // Use the NX toolchain
+-D BINDIR=Switch            // Define a bindir
+-D USING_HX_NX_RUNTIME      // Define a util flag for differentiating between HxNXRuntime and hxcpp-nx
+--macro nx.CrashDefines.init() // Sets crash handler defines
+--macro nx.Build.init()        // Sets build defines
 ```
-
-`nx.CrashDefines.init()` only sets the crash handler defines when the build did
-not ask for `HXCPP_NX_NO_CRASH_HANDLER`. `nx.Build.init()` writes
-`toolchain/nx-toolchain.xml` next to the generated `Build.xml`, and the
-toolchain overrides the runtime file groups.
 
 ## Socket lifecycle
 
@@ -157,6 +155,8 @@ Three Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
 
 `NXThreads.h` is force-included by the toolchain and its static anchor keeps the archive member in the link, because the `libsysbase` reference is weak.
 
+There is a future fix on libhxcpp ([OpenFL/libhxcpp#502](https://github.com/openfl/libhxcpp/issues/502), [OpenFL/libhxcpp#503](https://github.com/openfl/libhxcpp/pull/503)) for prevent  `pthread_detach()` can throw an `ENOSYS` and then `std::system_error`, which is a crash, it just prints a warning instead of crashing, but not detach the thread. But even with that, it's work of this runtime of really detaching threads for prevent the leak, HxNXRuntime will still have their own change of `__syscall_thread_detach` to make it work and prevent the crashes when another thing that aren't by libhxcpp tries to detach a thread.
+
 ## Optional Sys extensions (`HXCPP_HX_NX_SYS_EXTRA`)
 
 `HXCPP_HX_NX_SYS_EXTRA` is **disabled by default** and must be enabled per project. It changes how `Sys` and `FileSystem` behave, and a project that relied on the previous behaviour should keep the define off.
@@ -178,8 +178,8 @@ Without the define, `Sys` keeps the conservative NX behaviour. With the define:
 These functions are for changing the performance mode of the console, and restoring the original configuration.
 
 ```haxe
-// 0 = restore/default, 1 = max performance, 2 = fast load, 3 = power saver
-untyped __global__.nx_perf_apply(1);
+// 0 = restore/default, 1 = max performance, 2 = fast load, 3 = power saver, 4 = GPU 460 MHz
+  untyped __global__.nx_perf_apply(1);
 
 // Restore the configuration captured before the first change
 untyped __global__.nx_perf_restore();
@@ -188,14 +188,33 @@ untyped __global__.nx_perf_restore();
 | Profile | Value | Meaning |
 |---|---:|---|
 | `Default` | `0` | Restore the original configuration |
-| `Performance` | `1` | Highest official clocks for the current operation mode |
+| `Performance` | `1` | Official performance clocks (GPU 384 MHz handheld / 768 MHz docked) |
 | `FastLoad` | `2` | CPU 1785 MHz / minimum GPU, for loading screens |
 | `PowerSaver` | `3` | Lowest official clocks for the current operation mode |
+| `PerformancePlus` | `4` | Handheld GPU 460.8; docked keeps 768 MHz |
 
 The implementation only uses interfaces Nintendo exposes to regular applications:
 
 - `apm:am` (`apmInitialize`, `apmSetPerformanceConfiguration`)
 - `applet` (`appletGetOperationMode`, `appletSetCpuBoostMode`)
+
+It does not open any other service (`clkrst`, `pcv`, ...). Opening extra
+sessions on every call churns the service-manager sessions and can leave later
+service opens (audio, fs) without a free slot.
+
+Order matters: a CPU boost mode (`FastLoad` / `Type2`) forces its own
+configuration and pins the GPU at 76.8 MHz, ignoring whatever was written with
+`apmSetPerformanceConfiguration`. So `nx_perf_apply` always leaves the boost
+state first with `appletSetCpuBoostMode(Normal)`, writes the configurations,
+and only then enters `FastLoad` if the profile asks for it. This is why
+`appletCancelCpuBoostMode` is not used: on current firmware it returns success
+but leaves the boost configuration active.
+
+The active profile is also re-applied automatically when the applet regains
+focus or resumes (home menu, sleep), because the system switches to a low-power
+boost mode while the app is in the background and does not undo it on return.
+This uses `appletHook`, so the application must pump applet messages
+(`appletMainLoop`); SDL/Lime already do this in their event loop.
 
 Useful helpers:
 

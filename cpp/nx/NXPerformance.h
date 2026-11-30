@@ -30,9 +30,10 @@ extern "C" {
 // High level profiles handled by nx_perf_apply().
 typedef enum {
     NxPerfProfile_Default     = 0, //< Restore the configuration captured before the first change.
-    NxPerfProfile_Performance = 1, //< Highest official clocks for the current operation mode.
+    NxPerfProfile_Performance = 1, //< Official performance clocks (GPU 384 MHz handheld / 768 MHz docked).
     NxPerfProfile_FastLoad    = 2, //< CPU 1785 MHz / GPU minimum (loading screens).
     NxPerfProfile_PowerSaver  = 3, //< Lowest official clocks for the current operation mode.
+    NxPerfProfile_PerformancePlus = 4, //< Handheld GPU 460.8 MHz (0x92220008); docked keeps 768 MHz.
 } NxPerfProfile;
 
 // Returns 1 when the apm service is usable, 0 otherwise.
