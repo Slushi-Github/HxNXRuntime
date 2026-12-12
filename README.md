@@ -120,6 +120,15 @@ The runtime starts `socketInitializeDefault()` from a static constructor, before
 
 You do not need to call `socketInitializeDefault()` or `socketExit()` from Haxe.
 
+The same module owns the nxlink connection. HxNXRuntime provides
+`nxlinkConnectToHost()` (the function `nxlinkStdio()` calls) with libnx's
+behaviour plus tracking: the returned descriptor is closed on exit. The close
+only runs while the descriptor still belongs to nxlink (checked with
+`getpeername()` against `__nxlink_host`), so it is safe if the program or libnx
+already closed it, and it is safe to call more than once. Because nxlink
+`dup2()`s its socket onto `stdout`/`stderr`, those two descriptors are released
+too when they still point at the nxlink socket.
+
 ## Threads
 
 Three Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
@@ -155,7 +164,121 @@ Three Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
 
 `NXThreads.h` is force-included by the toolchain and its static anchor keeps the archive member in the link, because the `libsysbase` reference is weak.
 
-There is a future fix on libhxcpp ([OpenFL/libhxcpp#502](https://github.com/openfl/libhxcpp/issues/502), [OpenFL/libhxcpp#503](https://github.com/openfl/libhxcpp/pull/503)) for prevent  `pthread_detach()` can throw an `ENOSYS` and then `std::system_error`, which is a crash, it just prints a warning instead of crashing, but not detach the thread. But even with that, it's work of this runtime of really detaching threads for prevent the leak, HxNXRuntime will still have their own change of `__syscall_thread_detach` to make it work and prevent the crashes when another thing that aren't by libhxcpp tries to detach a thread.
+There is a fix on libhxcpp ([OpenFL/libhxcpp#502](https://github.com/openfl/libhxcpp/issues/502), [OpenFL/libhxcpp#503](https://github.com/openfl/libhxcpp/pull/503)) for prevent  `pthread_detach()` can throw an `ENOSYS` and then `std::system_error`, which is a crash, it just prints a warning instead of crashing, but not detach the thread. But even with that, it's work of this runtime of really detaching threads for prevent the leak, HxNXRuntime will still have their own change of `__syscall_thread_detach` to make it work and prevent the crashes when another thing that aren't by libhxcpp tries to detach a thread.
+
+## cppia and the SLJIT JIT
+
+`hxcpp` can load `.cppia` scripts at runtime. With the `scriptable` define, the
+host also gets the cppia compiler and, when the platform allows it, a JIT
+built on [SLJIT](https://github.com/zherczeg/sljit) that turns script
+functions into native ARM64 code. The stock configuration does not build on
+Switch because devkitA64 has no `sys/mman.h`, so HxNXRuntime supplies the
+executable-memory backend on top of libnx's JIT API.
+
+To use scripts in a project:
+
+```xml
+<haxedef name="scriptable" />
+```
+
+That single define builds the `cppia` group (SLJIT + the cppia compiler) and
+defines `HXCPP_SCRIPTABLE`. `CPPIA_JIT` is defined by the toolchain unless
+`CPPIA_NO_JIT` is set, so the JIT is enabled by default.
+
+At runtime cppia is still opt-in. Enable it once before loading a module:
+
+```haxe
+cpp.cppia.Host.enableJit(true);
+
+var module = cpp.cppia.Module.fromData(bytes.getData());
+module.boot();
+module.run();
+```
+
+`enableJit(true)` only reports that the program will run compiled scripts; if
+the JIT cannot start, the module falls back to the interpreter.
+
+### How the Switch CPPIA backend works
+
+The NX toolchain defines `HXCPP_ARM64` for the compiler. `CppiaCompiler.h` in
+libhxcpp does not auto-detect the CPU: it chooses SLJIT's backend from hxcpp's
+defines, and without `HXCPP_ARM64` it falls back to `HXCPP_M64` and selects the
+x86 backend.
+
+`xml/nx-files.xml` force-includes `cpp/cppia/NXSljit.h` into the `cppia`
+group only. That header reconfigures SLJIT before `sljitLir.c` is compiled:
+
+- `SLJIT_UTIL_STACK=0` and `SLJIT_EXECUTABLE_ALLOCATOR=0` remove the
+  `mmap`-based allocators and the stack helpers, which devkitA64 does not
+  provide.
+- `SLJIT_PROT_EXECUTABLE_ALLOCATOR=1` keeps the executable-offset arithmetic
+  (the JIT writes to one alias and executes from another).
+- `SLJIT_MALLOC_EXEC`, `SLJIT_FREE_EXEC` and `SLJIT_EXEC_OFFSET` are pointed at
+  the allocator implemented in `cpp/cppia/NXSljitAllocator.cpp`.
+
+The allocator reuses hxcpp's chunked allocator
+(`sljit_src/allocator_src/sljitExecAllocatorCore.c`) and replaces only
+`alloc_chunk`/`free_chunk` plus the lock. Each chunk is registered with libnx:
+
+- `jitCreate(JitType_CodeMemory, size, &size)` reserves the RW mapping.
+- `jitTransitionToExecutable(&jit)` creates the RX alias immediately, because
+  SLJIT flushes the instruction cache through the RX address while generating
+  code.
+- The `Jit` handle and both aliases live in a heap node, not inside the chunk
+  mapping. `jitClose` unmaps the RW alias before reading the rest of the handle,
+  so storing it in the chunk would fault on close. The chunk header only holds
+  the RX alias (for SLJIT's offset arithmetic) and a pointer to the node.
+- The allocator registers `atexit(nx_sljit_close_all)`: hbloader reuses the
+  process when the `.nro` returns to hbmenu, so every executable chunk is
+  released on exit. Leaking them crashes the next program.
+
+libnx requires the process to be allowed to use the JIT. On a retail console
+that permission depends on the loader; if `jitCreate` fails, cppia scripts
+still run through the interpreter.
+
+### Opting out
+
+If the JIT backend causes problems, or the program runs somewhere that cannot
+map executable memory, disable it:
+
+```xml
+<!-- Interpret cppia: no SLJIT at all (smallest binary) -->
+<haxedef name="CPPIA_NO_JIT" />
+```
+
+With `CPPIA_NO_JIT`, `CppiaCompiler.cpp` (the file that pulls in SLJIT) is not
+compiled, so the executable-memory backend is not needed either. Scripts still
+load and run through the interpreter, but slower.
+
+## MySQL client fixes
+
+hxcpp's `sys.db.Mysql` client does not build on devkitA64 as-is. The `cppia`
+work and the MySQL work use the same mechanism: libhxcpp stays untouched and
+`xml/nx-files.xml` force-includes a small header into the affected group only.
+
+newlib hides several POSIX declarations unless `__MISC_VISIBLE` is set or
+`__POSIX_VISIBLE >= 200809`, and the mysql group inherits mbedTLS's
+`_POSIX_C_SOURCE 200112L` (plus hxcpp's precompiled header). As a result:
+
+| Symbol | Problem | Fix in `cpp/mysql/NXPosixCompat.h` |
+|---|---|---|
+| `strdup`, `strndup` | declaration hidden | repeated prototypes (implementations already in libc) |
+| `MSG_NOSIGNAL` | macro hidden | fallback `0` (Switch has no `SIGPIPE`) |
+| `INADDR_NONE` | macro hidden | `((in_addr_t)0xffffffff)` |
+| `gethostbyname_r` | does not exist on Switch | inline wrapper over libnx `gethostbyname()` |
+
+The wrapper is not reentrant (libnx has no `_r` resolver), which is fine for the
+single connection the client uses. This replaces the manual patches hxcpp-nx
+applied to `src/hx/libs/mysql/socket.cpp` and `my_api.cpp`.
+
+`sys.db.Sqlite` needs two adjustments. SQLite's unix VFS references `fchown()`
+and `geteuid()` unconditionally, and neither exists on devkitA64, so
+`cpp/nx/NXPosixStubs.cpp` supplies weak versions (SQLite then skips the
+ownership change and answers "not root"). `xml/nx-files.xml` also builds
+`hxcpp_sqlite` with `SQLITE_OMIT_WAL` because WAL depends on `mmap()` and
+shared memory, neither available on devkitA64. Databases then use the rollback
+journal. `SQLITE_OMIT_LOAD_EXTENSION` is kept as well, since Switch builds are
+static and hxcpp has no dynamic loading.
 
 ## Optional Sys extensions (`HXCPP_HX_NX_SYS_EXTRA`)
 
@@ -337,6 +460,10 @@ The project layout for details:
 | `cpp/NXDate.cpp` | NX Date implementation |
 | `cpp/ssl/NXSSL*` | SSL/mbedTLS integration and root certificates |
 | `cpp/ssl/NXExtraCACerts.h` | Extra root certificates |
+| `cpp/cppia/NXSljit.h` | SLJIT configuration for Switch and allocator declarations |
+| `cpp/cppia/NXSljitAllocator.cpp` | Chunked SLJIT executable allocator on libnx `jit*` |
+| `cpp/mysql/NXPosixCompat.h` | POSIX symbols newlib hides in the mysql client (`strdup`, `MSG_NOSIGNAL`, `INADDR_NONE`, `gethostbyname_r`) |
+| `cpp/nx/NXPosixStubs.cpp` | Weak `fchown`/`geteuid` stubs that SQLite's unix VFS references |
 
 ## Troubleshooting
 

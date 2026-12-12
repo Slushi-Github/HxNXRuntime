@@ -17,6 +17,9 @@
       <file name="${NX_LIB_DIR}/cpp/nx/NXSocketRuntime.cpp" if="nx"/>
       <file name="${NX_LIB_DIR}/cpp/nx/NXThreads.cpp" if="nx"/>
 
+      <!-- POSIX calls newlib/libnx do not implement (SQLite needs them). -->
+      <file name="${NX_LIB_DIR}/cpp/nx/NXPosixStubs.cpp" if="nx"/>
+
       <!-- libhxcpp detaches every std::thread as soon as it is created, and
             again when the ThreadImpl is finalised. devkitA64's libsysbase
             ignores PTHREAD_CREATE_DETACHED and only pthread_join() frees the
@@ -63,5 +66,36 @@
       <file name="${HXCPP}src/hx/libs/ssl/SSL.cpp" filterout="nx"/>
       <file name="${NX_LIB_DIR}/cpp/ssl/NXSSL.cpp" if="nx"/>
       <file name="${NX_LIB_DIR}/cpp/ssl/NXSSLWrapper.cpp" if="nx"/>
+   </files>
+
+   <!-- mysql client.
+        newlib hides strdup()/strndup() when _POSIX_C_SOURCE is defined below
+        200809 (mbedTLS defines it before <string.h>), so the prototypes are
+        repeated for this group only. See cpp/mysql/NXPosixCompat.h. -->
+   <files id="hxcpp_mysql">
+      <compilerflag name="-include" value="${NX_LIB_DIR}/cpp/mysql/NXPosixCompat.h" if="nx"/>
+   </files>
+
+   <!-- sqlite.
+        WAL needs mmap() and shared memory, which devkitA64 does not provide,
+        so the engine falls back to the rollback journal. Loadable extensions
+        are dropped as well because Switch builds are static and hxcpp has no
+        dynamic loading. Mirrors what hxcpp-nx set for the nx target. -->
+   <files id="hxcpp_sqlite">
+      <compilerflag value="-DSQLITE_OMIT_WAL" if="nx"/>
+      <compilerflag value="-DSQLITE_OMIT_LOAD_EXTENSION" if="nx"/>
+   </files>
+
+   <!-- cppia JIT (SLJIT).
+        libhxcpp compiles SLJIT by including sljitLir.c from CppiaCompiler.cpp,
+        and its allocators use mmap()/sys/mman.h, which devkitA64 does not
+        provide. libhxcpp is left untouched: NXSljit.h is force-included into
+        this group only and switches SLJIT to the user-provided allocator API,
+        while NXSljitAllocator.cpp implements it on top of libnx's JIT
+        (jitCreate/jitTransitionToExecutable/jitClose). Define CPPIA_NO_JIT to
+        build without SLJIT at all (interpreted cppia). -->
+   <files id="cppia">
+      <compilerflag name="-include" value="${NX_LIB_DIR}/cpp/cppia/NXSljit.h" if="nx CPPIA_JIT"/>
+      <file name="${NX_LIB_DIR}/cpp/cppia/NXSljitAllocator.cpp" if="nx CPPIA_JIT"/>
    </files>
 </xml>

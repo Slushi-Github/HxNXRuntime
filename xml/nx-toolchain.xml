@@ -68,6 +68,10 @@
       <flag value='-DMBEDTLS_PLATFORM_TIME_ALT'/>
       <flag value="-DHX_NX"/>
       <flag value="-DHXCPP_NO_DYNAMIC_LOADING"/>
+      <!-- Switch is always ARM64. hxcpp derives some architecture choices from
+           these defines (for example cppia's SLJIT backend in CppiaCompiler.h),
+           and HxcppConfig.h only sets HXCPP_M64, which would select x86. -->
+      <flag value="-DHXCPP_ARM64" if="nx"/>
       <flag value="-DHXCPP_HX_NX_SYS_EXTRA" if="HXCPP_HX_NX_SYS_EXTRA"/>
       <flag value="-DHXCPP_NX_NO_OVERCLOCK" if="HXCPP_NX_NO_OVERCLOCK"/>
       <flag value='-ffunction-sections' />

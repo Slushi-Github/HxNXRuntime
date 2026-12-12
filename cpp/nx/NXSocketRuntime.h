@@ -31,9 +31,19 @@ extern "C" {
 // Safe to call more than once.
 void nx_socket_runtime_init(void);
 
-// Closes the socket only when nx_socket_runtime_init() started it.
-// Safe to call more than once.
+// Closes the socket only when nx_socket_runtime_init() started it, and closes
+// a tracked nxlink connection first. Safe to call more than once.
 void nx_socket_runtime_exit(void);
+
+// Registers the descriptor returned by nxlinkConnectToHost() so it is closed on
+// exit. The runtime provides nxlinkConnectToHost() itself and tracks it, so
+// this is only needed for connections opened through another path.
+void nx_socket_runtime_track_nxlink(int fd);
+
+// Closes the tracked nxlink connection if it is still the nxlink socket. If the
+// descriptor was already closed or reused, it is left untouched. Safe to call
+// more than once.
+void nx_socket_runtime_close_nxlink(void);
 
 #ifdef __cplusplus
 }
