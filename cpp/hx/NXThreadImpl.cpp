@@ -3,28 +3,51 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
-#include <system_error>
+#include <cstdlib>
+#include <new>
 #include <hx/thread/CountingSemaphore.hpp>
 #include "thread/ThreadImpl.hpp"
+
+#include <malloc.h>
+#include <switch.h>
+
+extern "C"
+{
+	extern char* fake_heap_start;
+	extern char* fake_heap_end;
+}
 
 #if defined(HX_NX)
 
 // NXThreadImpl - Nintendo Switch tweak for libhxcpp's thread implementation.
-// Define HXCPP_NX_THREAD_NO_FIX for the original behaviour.
 //
-// libhxcpp detaches every std::thread right after creating it, and detaches it
-// again when the ThreadImpl is finalised. On devkitA64 libsysbase ignores
-// PTHREAD_CREATE_DETACHED and only pthread_join() frees the stack, the handle
-// and the __pthread_t (threadWaitForExit + threadClose + __libnx_free). A
-// detached thread therefore leaks roughly one stack per finished thread, and
-// once pthread_create() runs out hx::thread::Thread_obj::create() reports
-// "Could not create thread".
+// On Switch a Haxe thread must not allocate memory to be born. hbloader runs
+// the NRO inside its own process and only leaves the app the memory the NRO did
+// not use; a Vulkan build (static Mesa/NVK) is ~47 MB and leaves roughly 8 MB of
+// heap. Lime's preloader creates its worker threads almost immediately, when the
+// newlib arena is nearly full (~150 KB free). Asking malloc for a 68 KB stack +
+// TLS + reent at that point makes newlib grow the heap through sbrk, and that
+// growth has been seen to abort inside _malloc_r instead of returning NULL.
 //
-// On Switch, thread_local destructors do NOT run when a thread finishes.
-// The ThreadInfoHolder's destructor (which calls GCRemoveRoot) never runs,
-// so the ThreadImpl is never collected, finalise never runs, and the join
-// never happens. This patch removes the GC root explicitly at the end of
-// run(), before the thread exits.
+// So the stacks come from a block in .bss (module memory is always mapped and
+// writable, while pages handed out by memalign can be uncommitted), and
+// threadCreate() is given that memory directly (each slot is page aligned and
+// holds stack + reent + TLS, as libnx expects). Finished threads are closed and
+// their slot reused the next time a thread is created. If every slot is busy the
+// job runs on the calling thread instead of allocating a stack.
+//
+// At exit the pool must be shut down explicitly (shutdownPool()): threadCreate
+// maps a mirror of the .bss stack that lives until threadClose(), and while
+// that mirror exists hbloader cannot unmap the NRO's .data/.bss code memory on
+// the way out (svcUnmapProcessCodeMemory fails, diagAbort 2347-0026). With the
+// old pthread stacks in the heap this could not happen.
+//
+// The original implementation used std::thread; libhxcpp detaches it right after
+// creating it, and on devkitA64 libsysbase ignores PTHREAD_CREATE_DETACHED, so a
+// detached thread leaked its stack ("Could not create thread" after ~95
+// threads). Also, thread_local destructors do NOT run when a Switch thread
+// finishes, so the ThreadInfoHolder's destructor (which calls GCRemoveRoot)
+// never ran; run() removes that GC root explicitly instead.
 
 namespace
 {
@@ -58,6 +81,185 @@ namespace
 	std::atomic_int nextThreadnumber(1);
 	const std::thread::id mainThreadId = std::this_thread::get_id();
 	thread_local int attachedId = -1;
+
+	// Reserved thread stacks (see the comment at the top of the file).
+	constexpr int nxPoolSlots = 8;
+	constexpr size_t nxPoolSlotSize = 0x12000; // 72 KB: ~71 KB stack + TLS + reent
+
+	// How far the heap really extends, in bytes after fake_heap_start.
+	u64 nxHeapMappedSize = 0;
+	u64 nxHeapLimitSize = 0;
+
+	// Under hbloader, libnx computes fake_heap_end from process memory info, and
+	// that limit can be far beyond the pages hbloader actually mapped for the
+	// NRO. sbrk() then happily moves the break into unmapped memory, and the
+	// first write to it is a data abort: that is the crash inside _malloc_r, the
+	// 0xd401 from svcMapMemory and the abort in the memset below. Clamp the
+	// limit to the mapped part so malloc returns NULL instead of poisoning the
+	// heap with memory that does not exist.
+	void clampHeapToMappedMemory()
+	{
+		if (!fake_heap_start || !fake_heap_end || fake_heap_end <= fake_heap_start)
+			return;
+
+		const u64 start = (u64)fake_heap_start;
+		const u64 limit = (u64)fake_heap_end;
+
+		nxHeapLimitSize = limit - start;
+
+		u64 addr = start;
+
+		while (addr < limit)
+		{
+			MemoryInfo info = {};
+			u32 pageInfo = 0;
+
+			if (R_FAILED(svcQueryMemory(&info, &pageInfo, addr)))
+				break;
+
+			if (info.type == MemType_Unmapped)
+				break;
+
+			u64 next = info.addr + info.size;
+
+			if (next <= addr)
+				break;
+
+			addr = next;
+		}
+
+		if (addr < limit)
+			fake_heap_end = (char*)addr;
+
+		nxHeapMappedSize = addr - start;
+	}
+
+	struct NxStackSlot
+	{
+		void* mem = nullptr;
+		Thread thread = {};
+		// Owner while the OS thread is alive. Cleared when the thread is closed,
+		// so the slot can be handed to the next thread.
+		void* owner = nullptr;
+	};
+
+	NxStackSlot nxStackSlots[nxPoolSlots];
+	Mutex nxPoolMutex = 0;
+	bool nxPoolReady = false;
+
+	// The stacks live in .bss, not in the heap. memalign() hands back pages that
+	// the kernel reports with perm=None on some launches (the loader leaves part
+	// of the heap range uncommitted), and threadCreate() then fails with 0xd401
+	// when it maps the stack mirror, which left the app running its worker on the
+	// main thread (black screen). Module memory is always mapped and writable.
+	alignas(0x1000) u8 nxPoolMemory[nxPoolSlots * nxPoolSlotSize];
+
+	void shutdownPool();
+
+	void preparePool()
+	{
+		clampHeapToMappedMemory();
+
+		for (int i = 0; i < nxPoolSlots; ++i)
+			nxStackSlots[i].mem = nxPoolMemory + i * nxPoolSlotSize;
+
+		nxPoolReady = true;
+
+		// Close every stack mirror before returning to hbloader (see
+		// shutdownPool()). Registered here, on first use, so apps that exit
+		// through exit() (Sys.exit) run it during __call_exitprocs, before the
+		// __nx_exit trampoline hands control back to the loader.
+		atexit(shutdownPool);
+	}
+
+	// Closing the pool down at exit. threadCreate() maps a mirror of each
+	// .bss stack, and that mirror lives until threadClose(). The stacks are in
+	// the NRO's .data/.bss code-memory segment, so a mirror that is still alive
+	// when the NRO returns makes hbloader's svcUnmapProcessCodeMemory for that
+	// segment fail: diagAbort(2347-0026), the fatal-error dialog on every clean
+	// exit. (With pthread stacks in the heap this never happened, because the
+	// heap is not code memory.)
+	//
+	// Finished threads are waited for briefly and closed. Threads still alive
+	// after the grace period cannot be terminated from outside (Horizon has no
+	// terminate-thread SVC) and idle workers blocked on a Haxe semaphore would
+	// never finish, so their mirrors are closed anyway: threadClose() unmaps
+	// the mirror and drops the handle, leaving the blocked thread asleep in
+	// the kernel forever, exactly like the detached pthread workers the old
+	// implementation abandoned on exit. The slot of the thread calling this
+	// (a crash reported from a worker) is left alone.
+	void shutdownPool()
+	{
+		static std::atomic_bool poolShutdownDone(false);
+
+		if (poolShutdownDone.exchange(true))
+			return;
+
+		Thread open[nxPoolSlots];
+		int openCount = 0;
+		const Handle self = threadGetCurHandle();
+
+		mutexLock(&nxPoolMutex);
+
+		if (nxPoolReady)
+		{
+			for (auto& slot : nxStackSlots)
+			{
+				if (!slot.mem || !slot.owner || slot.owner == reinterpret_cast<void*>(~0ull))
+					continue;
+
+				if (!slot.thread.handle || slot.thread.handle == self)
+					continue;
+
+				open[openCount++] = slot.thread;
+				slot.owner = nullptr;
+			}
+		}
+
+		mutexUnlock(&nxPoolMutex);
+
+		if (!openCount)
+			return;
+
+		// Grace period: give workers a chance to finish on their own. Poll all
+		// of them together so idle workers cost one shared timeout, not one
+		// per thread.
+		int abandoned = openCount;
+
+		for (int i = 0; i < 50 && abandoned > 0; ++i)
+		{
+			abandoned = 0;
+
+			for (int j = 0; j < openCount; ++j)
+			{
+				s32 index = 0;
+				Handle handle = open[j].handle;
+
+				if (R_FAILED(svcWaitSynchronization(&index, &handle, 1, 0)))
+					++abandoned;
+			}
+
+			if (abandoned)
+				svcSleepThread(10000000ULL); // 10 ms
+		}
+
+		int closed = 0;
+
+		for (int j = 0; j < openCount; ++j)
+		{
+			threadClose(&open[j]);
+			++closed;
+		}
+
+		fprintf(stderr, "[HxNXRuntime] thread pool shutdown: %d stacks closed, %d abandoned threads\n", closed, abandoned);
+	}
+
+	struct ThreadStartArgs
+	{
+		hx::thread::Thread_obj::CreateFunction job;
+		hx::thread::ThreadImpl thread;
+		hx::thread::CountingSemaphore semaphore;
+	};
 
 	// For a thread without a ThreadImpl, which current() would allocate
 	int unregisteredId()
@@ -112,6 +314,76 @@ namespace
 
 		hx::UnregisterCurrentThread();
 	}
+
+	void entryMain(void* arg)
+	{
+		auto args = static_cast<ThreadStartArgs*>(arg);
+
+		// Keep the values in this frame: the heap block is not visible to the GC.
+		auto job = args->job;
+		auto thread = args->thread;
+		auto semaphore = args->semaphore;
+
+		delete args;
+
+		run(thread, job, semaphore);
+	}
+
+	// Entry point for the threads started on a reserved stack (libnx API).
+	void threadEntryNx(void* arg)
+	{
+		entryMain(arg);
+	}
+
+	// Last resort when every reserved stack is busy. Run the job on the calling
+	// thread instead of allocating one: with the heap this tight a malloc for a
+	// stack can abort inside _malloc_r instead of returning NULL, and the
+	// exception path needs memory to unwind as well. The caller's stack is
+	// already registered with the GC, so only the thread-local ThreadImpl is
+	// swapped to keep Thread.current() pointing at the thread the job was
+	// created for.
+	void runInline(hx::thread::ThreadImpl thread, hx::thread::Thread_obj::CreateFunction job, hx::thread::CountingSemaphore semaphore)
+	{
+		ThreadInfoHolder saved = tls;
+
+		auto root = new hx::Object* { thread.GetPtr() };
+
+		hx::GCAddRoot(root);
+		tls.set(root);
+
+		semaphore->release();
+
+		try
+		{
+			job();
+		}
+		catch(Dynamic e)
+		{
+			hx::strbuf buf;
+			String err = e==null() ? HX_CSTRING("null") : e->toString();
+			fprintf(stderr, "Uncaught exception in thread: %s\n", err.utf8_str(&buf));
+		}
+		catch(...)
+		{
+			fprintf(stderr, "Uncaught native exception in thread\n");
+		}
+
+		tls = saved;
+
+		if (root)
+		{
+			hx::GCRemoveRoot(root);
+			delete root;
+		}
+	}
+}
+
+// Closes every reserved stack (see shutdownPool()). The atexit handler
+// registered in preparePool() runs it on exit(); the crash handler and the
+// applet guard also call it before their _Exit(), since _Exit skips atexit.
+extern "C" void nxThreadPoolShutdown (void)
+{
+	shutdownPool();
 }
 
 hx::thread::Thread hx::thread::Thread_obj::create(CreateFunction job)
@@ -121,19 +393,19 @@ hx::thread::Thread hx::thread::Thread_obj::create(CreateFunction job)
 #else
 
 	auto semaphore = new hx::thread::CountingSemaphore_obj(0);
-	ThreadImpl_obj* obj;
-	try
-	{
-		obj = new ThreadImpl_obj(nextThreadnumber++, job, semaphore);
-	}
-	catch (const std::system_error&)
-	{
-		return hx::Throw(HX_CSTRING("Could not create thread"));
-	}
+
+	ThreadImpl_obj* obj = new ThreadImpl_obj(nextThreadnumber++, job, semaphore);
 
 	hx::GCSetFinalizer(obj, ThreadImpl_obj::finalise);
 	hx::GCPrepareMultiThreaded();
-	
+
+	if (!obj->native->ownsHandle)
+	{
+		// No reserved stack was available. Run the job on this thread so the
+		// caller does not block forever on the semaphore below.
+		runInline(obj, job, semaphore);
+	}
+
 	semaphore->acquire();
 
 	return hx::thread::Thread{ obj };
@@ -207,12 +479,111 @@ hx::thread::ThreadImpl_obj::ThreadImpl_obj(const int _id, Thread_obj::CreateFunc
 }
 
 hx::thread::ThreadImpl_obj::Native::Native(Thread_obj::CreateFunction _job, ThreadImpl _thread, CountingSemaphore _semaphore)
-	: thread(run, _thread, _job, _semaphore)
-	, handle(thread.native_handle())
+	: thread()
+	, handle(nullptr)
 	, ownsHandle(false)
 {
-	// HX_WINDOWS is defined, so thread.detach() is skipped.
-	// The thread stays joinable; the finaliser calls join() instead.
+	auto args = new ThreadStartArgs { _job, _thread, _semaphore };
+
+	// Pick a reserved stack. threadCreate() receives the memory explicitly, so
+	// no newlib allocation is involved. Stacks of threads that already finished
+	// are closed here and handed to the new thread: their ThreadImpl may still
+	// be waiting for the GC, but the OS thread is gone and libnx told us so.
+	NxStackSlot* slot = nullptr;
+
+	mutexLock(&nxPoolMutex);
+
+	if (!nxPoolReady)
+		preparePool();
+
+	for (auto& candidate : nxStackSlots)
+	{
+		if (!candidate.mem)
+			continue;
+
+		if (candidate.owner)
+		{
+			s32 index = 0;
+			Handle handle = candidate.thread.handle;
+
+			// Timeout 0: reports whether the thread already finished.
+			if (R_FAILED(svcWaitSynchronization(&index, &handle, 1, 0)))
+				continue;
+
+			threadClose(&candidate.thread);
+			candidate.owner = nullptr;
+		}
+
+		slot = &candidate;
+		slot->owner = this;
+
+		break;
+	}
+
+	mutexUnlock(&nxPoolMutex);
+
+	static std::atomic_bool failReported(false);
+
+	if (slot)
+	{
+		static std::atomic_bool boundsReported(false);
+
+		if (!boundsReported.exchange(true))
+		{
+			fprintf(stderr, "[HxNXRuntime] heap %llu/%llu KB, %d stacks in .bss at %p\n",
+				(unsigned long long)(nxHeapMappedSize / 1024),
+				(unsigned long long)(nxHeapLimitSize / 1024),
+				nxPoolSlots, (void*)nxPoolMemory);
+		}
+
+		Result rc = threadCreate(&slot->thread, threadEntryNx, args, slot->mem, nxPoolSlotSize, 0x2C, -2);
+
+		if (R_SUCCEEDED(rc))
+		{
+			// threadCreate() only prepares the thread; threadStart() runs it
+			// (this is what libsysbase's pthread wrapper does as well).
+			rc = threadStart(&slot->thread);
+
+			if (R_SUCCEEDED(rc))
+			{
+				static std::atomic_bool poolReported(false);
+
+				if (!poolReported.exchange(true))
+					fprintf(stderr, "[HxNXRuntime] Haxe threads use the reserved stacks\n");
+
+				// The address of the slot tells finalise() how to release it.
+				handle = reinterpret_cast<std::thread::native_handle_type>(slot);
+				ownsHandle = true;
+
+				return;
+			}
+
+			if (!failReported.exchange(true))
+				fprintf(stderr, "[HxNXRuntime] threadStart failed: 0x%x\n", rc);
+		}
+		else if (!failReported.exchange(true))
+		{
+			fprintf(stderr, "[HxNXRuntime] threadCreate failed: 0x%x (slot=%p)\n", rc, slot->mem);
+		}
+
+		threadClose(&slot->thread);
+
+		mutexLock(&nxPoolMutex);
+		slot->owner = reinterpret_cast<void*>(~0ull); // never reuse this stack
+		mutexUnlock(&nxPoolMutex);
+	}
+	else if (!failReported.exchange(true))
+	{
+		fprintf(stderr, "[HxNXRuntime] no reserved thread stack is available\n");
+	}
+
+	// Every reserved stack is busy: let create() run the job on this thread.
+	static std::atomic_bool busyReported(false);
+
+	if (!busyReported.exchange(true))
+		fprintf(stderr, "[HxNXRuntime] running the job on the calling thread\n");
+
+	delete args;
 }
 
 Dynamic hx::thread::ThreadImpl_obj::getSlot(const int id)
@@ -268,12 +639,33 @@ void hx::thread::ThreadImpl_obj::finalise(hx::Object* obj)
 	auto thread = reinterpret_cast<ThreadImpl_obj*>(obj);
 	auto native = std::unique_ptr<ThreadImpl_obj::Native>{ thread->native };
 
-	// On Switch, only pthread_join() frees the stack, handle and __pthread_t.
-	// detach() returns ENOSYS (ignored by libsysbase).
-	if (native->thread.joinable())
+	// Give the reserved stack back, but only if the slot is still ours: a new
+	// thread may already have taken it over (finished threads are reclaimed when
+	// the next one is created, without waiting for this finaliser to run).
+	if (!native->ownsHandle || !native->handle)
+		return;
+
+	mutexLock(&nxPoolMutex);
+
+	for (auto& slot : nxStackSlots)
 	{
-		native->thread.join();
+		if (reinterpret_cast<std::thread::native_handle_type>(&slot) != native->handle)
+			continue;
+
+		if (slot.owner == native.get())
+		{
+			threadWaitForExit(&slot.thread);
+			threadClose(&slot.thread);
+			slot.owner = nullptr;
+		}
+
+		break;
 	}
+
+	mutexUnlock(&nxPoolMutex);
+
+	native->handle = nullptr;
+	native->ownsHandle = false;
 }
 
 #endif

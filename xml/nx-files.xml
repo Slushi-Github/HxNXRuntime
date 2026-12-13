@@ -27,12 +27,12 @@
             its stack until pthread_create() fails with "Could not create
             thread". On Switch, thread_local destructors don't run when a
             thread finishes, so the GC root is never removed and the
-            ThreadImpl is never collected. The override copies the original
-            file and patches the constructor (skip detach) and run()
-            (explicit GCRemoveRoot at the end). This is the default behaviour
-            on Switch; define HXCPP_NX_THREAD_NO_FIX to use the original
-            libhxcpp ThreadImpl and get the leak. -->
-      <section if="nx" unless="HXCPP_NX_THREAD_NO_FIX">
+            ThreadImpl is never collected. The override replaces std::thread
+            with libnx threads on reserved .bss stacks (no allocation at
+            thread birth), removes the GC root explicitly at the end of run(),
+            and closes every stack mirror at exit so hbloader can unmap the
+            NRO. Always applied on Switch; there is no opt-out. -->
+      <section if="nx">
          <file name="src/hx/thread/ThreadImpl.cpp" filterout="nx"/>
          <file name="${NX_LIB_DIR}/cpp/hx/NXThreadImpl.cpp"/>
       </section>

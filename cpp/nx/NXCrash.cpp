@@ -143,6 +143,11 @@ static void (*s_shutdownHook) (void) = NULL;
 
 extern "C" void nx_socket_runtime_exit (void) __attribute__((weak));
 
+/* Reserved thread-stack teardown (cpp/hx/NXThreadImpl.cpp). _Exit() below
+   skips the atexit handler that normally runs it, so call it here. Weak so
+   this file links even if the thread override is ever dropped. */
+extern "C" void nxThreadPoolShutdown (void) __attribute__((weak));
+
 struct NXCrashFrames
 {
 	void **data;
@@ -859,6 +864,12 @@ static void nxCrashExit (void)
 	{
 		nxCrashMarker ("nx_socket_runtime_exit()");
 		nx_socket_runtime_exit ();
+	}
+
+	if (nxThreadPoolShutdown != NULL)
+	{
+		nxCrashMarker ("nxThreadPoolShutdown()");
+		nxThreadPoolShutdown ();
 	}
 
 	nxCrashMarker ("_Exit(0)");

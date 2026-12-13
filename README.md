@@ -142,25 +142,62 @@ Three Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
   `std::terminate()`, which throws the `"<none>"` abort with no active exception. The
   no-op hook makes `pthread_detach()` succeed without doing anything. This is
   always needed: without it, creating a thread crashes immediately. With the
-  leak fix (default), `NXThreadImpl.cpp` never calls `detach()` because
-  `HX_WINDOWS` is defined, so the hook is a safety net; without the fix
-  (`HXCPP_NX_THREAD_NO_FIX`), libhxcpp calls `detach()` from `Thread.create()`
-  and `finalise()`, and the hook is required to prevent the crash.
+  leak fix (default), `NXThreadImpl.cpp` never calls `detach()` because it does
+  not use `std::thread`/`pthread` at all (see below), so the hook is a safety
+  net for any other code that detaches threads; the stock libhxcpp
+  `ThreadImpl` calls `detach()` from both `Thread.create()` and `finalise()`, and
+  the hook is required to prevent the crash there.
 - **Thread memory leak fix** (default on Switch): On Switch, `thread_local` destructors are **not executed** when a thread finishes. The `ThreadInfoHolder` (which holds the GC root for the `ThreadImpl`) never runs its destructor, so the GC root is never removed, the `ThreadImpl` is never collected, `finalise()` never runs, and `pthread_join()` never frees the stack. A detached thread leaks ~128 KB of stack per finished thread, and after ~95 threads `pthread_create()` fails with `"Could not create thread"`.
 
   The fix (`cpp/hx/NXThreadImpl.cpp`) replaces hxcpp's `ThreadImpl.cpp` by
-  default on Switch. It copies the original file and makes two changes:
+  default on Switch. It copies the original file and makes these changes:
 
-  1. `HX_WINDOWS` is defined so the `Native` constructor skips `thread.detach()`, keeping the thread joinable.
-  2. At the end of `run()`, the GC root is removed **explicitly** (`GCRemoveRoot` + `delete`) before the thread exits, so the `ThreadImpl` becomes garbage immediately and the finaliser can call `join()` to free the stack.
+  1. Threads are not created with `std::thread`/`pthread` at all, and a Haxe
+     thread must not allocate memory to be born. An NRO runs inside hbloader's
+     process with a reduced heap (roughly 8 MB left by a 47 MB NRO), and Lime's
+     preloader creates its first worker threads while only ~150 KB of the
+     malloc arena are free. Even a reduced `pthread_create()` stack does not
+     fit reliably there: its internal `memalign` grows the heap through
+     `sbrk`, which aborts inside `_malloc_r` instead of returning `NULL` (and
+     the exception unwinder cannot `malloc` either). Eight reserved stacks of
+     72 KB therefore live in a `.bss` block (module memory is always mapped
+     and writable, unlike heap pages `memalign` can hand back uncommitted —
+     those report `perm=None` and `threadCreate()` then fails with `0xd401`
+     when it maps the stack mirror). Each slot is page aligned and holds
+     stack + reent + TLS, as libnx expects; `threadCreate()` is given the
+     memory directly and `threadStart()` runs it, so creating a thread
+     allocates nothing. The `std::thread` member of `Native` is left
+     default-constructed and the slot is identified by its `handle` field.
+     On first use the heap limit is also clamped to the part of
+     `fake_heap_start..fake_heap_end` that `svcQueryMemory` reports as mapped,
+     so `malloc` returns `NULL` instead of handing out pages that do not exist.
+  2. Finished threads are reused. When a thread is created, a slot whose OS
+     thread already finished (`svcWaitSynchronization` with timeout 0) is
+     closed and handed to the new thread, without waiting for the old
+     `ThreadImpl`'s GC finaliser. `finalise()` gives the stack back
+     (`threadWaitForExit` + `threadClose`) only if the slot is still its own.
+  3. If every reserved stack is busy (or `threadCreate`/`threadStart` fails),
+     the job runs inline on the calling thread (with `Thread.current()` still
+     pointing at the new `ThreadImpl`) instead of allocating or throwing, so
+     the caller does not deadlock on the creation semaphore.
+  4. At the end of `run()`, the GC root is removed **explicitly**
+     (`GCRemoveRoot` + `delete`) before the thread exits, so the `ThreadImpl`
+     becomes garbage immediately and the finaliser can free the slot.
+  5. The pool is shut down at exit (`nxThreadPoolShutdown()`, registered with
+     `atexit()` on first use; the crash handler and applet guard also call it
+     before their `_Exit()`, which skips `atexit`).
+     `threadCreate()` maps a mirror of each `.bss` stack that lives until
+     `threadClose()`; while a mirror is alive, hbloader cannot
+     `svcUnmapProcessCodeMemory` the NRO's `.data`/`.bss` segment on the way
+     out and aborts with `2347-0026`, showing the fatal-error dialog on every
+     clean exit. (Heap/`pthread` stacks could never cause this: the heap is
+     not code memory.) Shutdown waits briefly (~0.5 s) for workers to finish,
+     then closes every remaining mirror. Threads still blocked at that point
+     cannot be terminated from outside (Horizon has no terminate-thread SVC);
+     closing the mirror leaves them asleep in the kernel, exactly like the
+     detached `pthread` workers the old implementation abandoned on exit.
 
-  This replaces the original approach of relying on `thread_local` destructors, which do not run on Switch. The original `detach()` call in the constructor and the `detach()` call in `finalise()` are both replaced with `join()`, because `pthread_detach()` is `ENOSYS` on libnx and only `pthread_join()` releases the thread's resources.
-
-  To opt out and use the original libhxcpp behaviour (leaks memory):
-
-  ```xml
-  <haxedef name="HXCPP_NX_THREAD_NO_FIX" />
-  ```
+  This replaces the original approach of relying on `thread_local` destructors, which do not run on Switch. There is no opt-out: the override is always applied on Switch.
 
 `NXThreads.h` is force-included by the toolchain and its static anchor keeps the archive member in the link, because the `libsysbase` reference is weak.
 
@@ -290,7 +327,7 @@ static and hxcpp has no dynamic loading.
 
 Without the define, `Sys` keeps the conservative NX behaviour. With the define:
 
-- `Sys.getEnv` / `Sys.putEnv` use a thread-safe in-memory map, since HorizonOS does not expose a process environment. `getEnv` returns `null` for missing variables, `putEnv(name, null)` removes one, and values are UTF-8 and may contain `=`.
+- `Sys.getEnv` / `Sys.putEnv` use a thread-safe in-memory map, since HorizonOS does not expose a process environment. `getEnv` returns `null` for missing variables, `putEnv(name, null)` removes one, and values are UTF-8 and may contain `=`. With the define on, `getenv`, `setenv`, `unsetenv` and `putenv` are routed through that same map, so native code (SDL's `SDL_getenv`, Mesa, NVK, ...) and Haxe always see the same environment.
 - `Sys.getCwd` starts at the real process directory (`sdmc:/switch/` when launched from hbmenu) and always ends with `/`.
 - `Sys.setCwd` accepts absolute (`sdmc:/...`) and relative paths, normalizes `.`, `..` and backslashes, checks that the target exists and then changes the real newlib/fsdev cwd, so relative `File`/`FileSystem` calls follow it. If the directory does not exist, the cwd is left unchanged.
 - `FileSystem.fullPath` resolves relative paths against the current directory and returns `null` if the path does not exist.
@@ -450,7 +487,7 @@ The project layout for details:
 | `xml/nx-files.xml` | Also selects hxcpp's POSIX semaphore implementation on Switch |
 | `cpp/nx/NXSocketRuntime.*` | Socket lifecycle and link anchor |
 | `cpp/nx/NXThreads.*` | `pthread_detach` hook and link anchor |
-| `cpp/hx/NXThreadImpl.cpp` | Thread leak fix: explicit GC root removal and `join()` in finaliser |
+| `cpp/hx/NXThreadImpl.cpp` | Reserved `.bss` thread-stack pool with libnx threads (no allocation at thread birth), explicit GC root removal, pool shutdown at exit |
 | `cpp/nx/NXPerformance.*` | `nx_perf_*` implementation and stubs |
 | `cpp/nx/NXCrash.*` | Native Crash report handler |
 | `cpp/nx/NXScreen.*` | Framebuffer text renderer shared by the crash and applet screens |

@@ -126,22 +126,20 @@ extern "C" void nx_socket_runtime_close_nxlink(void)
      * connection survives even when the original descriptor is gone. Release
      * those references too, but only while they still point at the nxlink
      * socket: the application may have replaced or closed them.
+     *
+     * /dev/null is not reopened here. This function also runs from an
+     * atexit() handler, after the application may have unmounted the device
+     * `defaultDevice` points at (Lime unmounts romfs before exiting). A path
+     * without a device prefix resolves through that stale index, and newlib's
+     * open() dereferences the now empty devoptab slot without checking it,
+     * turning a clean exit into a data abort. Closing the descriptors releases
+     * the socket references, which is the only thing this function needs.
      */
-    int nullFd = open("/dev/null", O_WRONLY);
-
     for (int target = STDOUT_FILENO; target <= STDERR_FILENO; ++target)
     {
-        if (!nxSocketIsNxlink(target))
-            continue;
-
-        if (nullFd >= 0)
-            dup2(nullFd, target);
-        else
+        if (nxSocketIsNxlink(target))
             close(target);
     }
-
-    if (nullFd > STDERR_FILENO)
-        close(nullFd);
 }
 
 extern "C" void nx_socket_runtime_exit(void)

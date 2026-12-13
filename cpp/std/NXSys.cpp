@@ -3,6 +3,8 @@
 
 #if defined(HX_NX)
 #include <switch/arm/counter.h>
+#include <errno.h>
+#include <string.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -99,6 +101,13 @@ namespace
    {
       static std::unordered_map<std::string, std::string> *sMap = new std::unordered_map<std::string, std::string>();
       return *sMap;
+   }
+
+   // Same rules POSIX setenv() applies: a name is required, cannot be empty and
+   // cannot contain '='. Values are free-form and may contain '='.
+   bool nxEnvValidName(const char *name)
+   {
+      return name != nullptr && name[0] != '\0' && strchr(name, '=') == nullptr;
    }
 
    std::mutex &nxCwdMutex()
@@ -212,6 +221,85 @@ namespace
    #endif // defined(HXCPP_HX_NX_SYS_EXTRA)
 }
 
+#if defined(HXCPP_HX_NX_SYS_EXTRA)
+// HorizonOS does not expose a process environment, so newlib's environment
+// starts empty and only holds what setenv()/putenv() create. Native code
+// (SDL_getenv, Mesa, NVK, ...) talks to that environment directly, while
+// libhxcpp's Sys.getEnv/Sys.putEnv used the map above. A variable set from
+// Haxe was therefore invisible to native libraries, and a variable set by a
+// native library was invisible to Haxe.
+//
+// Route the C environment functions through the same map so there is a single
+// implementation: Haxe, SDL and every other native caller see the same values.
+extern "C"
+{
+   char *getenv(const char *name)
+   {
+      if (!nxEnvValidName(name))
+         return nullptr;
+
+      std::lock_guard<std::mutex> lock(nxEnvMutex());
+      auto it = nxEnvMap().find(name);
+      if (it == nxEnvMap().end())
+         return nullptr;
+
+      return const_cast<char *>(it->second.c_str());
+   }
+
+   int setenv(const char *name, const char *value, int overwrite)
+   {
+      if (!nxEnvValidName(name) || value == nullptr)
+      {
+         errno = EINVAL;
+         return -1;
+      }
+
+      std::lock_guard<std::mutex> lock(nxEnvMutex());
+      auto it = nxEnvMap().find(name);
+      if (it != nxEnvMap().end() && !overwrite)
+         return 0;
+
+      nxEnvMap()[name] = value;
+      return 0;
+   }
+
+   int unsetenv(const char *name)
+   {
+      if (!nxEnvValidName(name))
+      {
+         errno = EINVAL;
+         return -1;
+      }
+
+      std::lock_guard<std::mutex> lock(nxEnvMutex());
+      nxEnvMap().erase(name);
+      return 0;
+   }
+
+   int putenv(char *string)
+   {
+      if (string == nullptr)
+      {
+         errno = EINVAL;
+         return -1;
+      }
+
+      char *separator = strchr(string, '=');
+      if (separator == nullptr || separator == string)
+      {
+         errno = EINVAL;
+         return -1;
+      }
+
+      // putenv() keeps the caller's buffer, but the string may be released
+      // right after the call, so copy the value into the map.
+      std::lock_guard<std::mutex> lock(nxEnvMutex());
+      nxEnvMap()[std::string(string, (size_t)(separator - string))] = std::string(separator + 1);
+      return 0;
+   }
+}
+#endif // defined(HXCPP_HX_NX_SYS_EXTRA)
+
 String _hx_std_get_env( String v )
 {
    #if defined(HXCPP_HX_NX_SYS_EXTRA)
@@ -220,26 +308,14 @@ String _hx_std_get_env( String v )
 
    hx::strbuf buf;
    const char *keyPtr = v.utf8_str(&buf);
-   std::string key(keyPtr ? keyPtr : "");
-   if (key.empty())
+   if (keyPtr == nullptr)
       return String();
 
-   std::string val;
-   bool found = false;
-   {
-      std::lock_guard<std::mutex> lock(nxEnvMutex());
-      auto it = nxEnvMap().find(key);
-      if (it != nxEnvMap().end())
-      {
-         val = it->second;
-         found = true;
-      }
-   }
-
-   if (!found)
+   const char *value = getenv(keyPtr);
+   if (value == nullptr)
       return String();
 
-   return String::create(val.c_str(), (int)val.size());
+   return String::create(value, (int)strlen(value));
    #else
    (void)v;
    return String();
@@ -254,21 +330,18 @@ void _hx_std_put_env( String e, String v )
 
    hx::strbuf kbuf;
    const char *keyPtr = e.utf8_str(&kbuf);
-   std::string key(keyPtr ? keyPtr : "");
-   if (key.empty())
+   if (keyPtr == nullptr || keyPtr[0] == '\0')
       return;
 
-   std::lock_guard<std::mutex> lock(nxEnvMutex());
    if (v == null())
    {
-      nxEnvMap().erase(key);
+      unsetenv(keyPtr);
+      return;
    }
-   else
-   {
-      hx::strbuf vbuf;
-      const char *valPtr = v.utf8_str(&vbuf);
-      nxEnvMap()[key] = valPtr ? std::string(valPtr) : std::string();
-   }
+
+   hx::strbuf vbuf;
+   const char *valPtr = v.utf8_str(&vbuf);
+   setenv(keyPtr, valPtr ? valPtr : "", 1);
    #else
    (void)e;
    (void)v;
