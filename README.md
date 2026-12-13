@@ -21,12 +21,13 @@ HxNXRuntime adds the NX toolchain, the NX runtime sources and the socket lifecyc
   - `Date`
   - Threads
   - SSL/mbedTLS, loading the console's root certificates
+  - CPPIA
 - Owns the libnx socket lifecycle:
   - starts the default socket before Haxe runs, and
   - closes it with `socketExit()` on normal exit, on `exit()`, and after an uncaught Haxe exception.
 - Adds the official `nx_perf_*` performance API (`apm:am` + `applet`).
 - Offers an optional `HXCPP_HX_NX_SYS_EXTRA` mode (disabled by default) with an in-memory environment and a working current directory.
-- Implements a native crash handler, with optional crash reports to SD card.
+- Implements a native crash handler, with optional crash reports to the SD card.
 - Refuses to start in applet mode when the project opts in, with a graphical notice and a clean return to hbmenu.
 - Keeps libhxcpp untouched: every NX change lives in this library.
 
@@ -203,7 +204,7 @@ Three Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
 
 There is a fix on libhxcpp ([OpenFL/libhxcpp#502](https://github.com/openfl/libhxcpp/issues/502), [OpenFL/libhxcpp#503](https://github.com/openfl/libhxcpp/pull/503)) for prevent  `pthread_detach()` can throw an `ENOSYS` and then `std::system_error`, which is a crash, it just prints a warning instead of crashing, but not detach the thread. But even with that, it's work of this runtime of really detaching threads for prevent the leak, HxNXRuntime will still have their own change of `__syscall_thread_detach` to make it work and prevent the crashes when another thing that aren't by libhxcpp tries to detach a thread.
 
-## cppia and the SLJIT JIT
+## CPPIA and the SLJIT JIT
 
 `hxcpp` can load `.cppia` scripts at runtime. With the `scriptable` define, the
 host also gets the cppia compiler and, when the platform allows it, a JIT
