@@ -29,6 +29,10 @@
    links without it. */
 extern "C" void nx_socket_runtime_exit (void) __attribute__((weak));
 
+/* Reserved thread-stack teardown (cpp/hx/NXThreadImpl.cpp), called before
+   _Exit() because _Exit skips atexit. Weak for the same reason as above. */
+extern "C" void nxThreadPoolShutdown (void) __attribute__((weak));
+
 static void (*s_shutdownHook) (void) = NULL;
 
 /*
@@ -49,6 +53,11 @@ static void nxAppletModeExit (void)
 	if (nx_socket_runtime_exit != NULL)
 	{
 		nx_socket_runtime_exit ();
+	}
+
+	if (nxThreadPoolShutdown != NULL)
+	{
+		nxThreadPoolShutdown ();
 	}
 
 	_Exit (0);
