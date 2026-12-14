@@ -254,6 +254,24 @@ namespace
 		fprintf(stderr, "[HxNXRuntime] thread pool shutdown: %d stacks closed, %d abandoned threads\n", closed, abandoned);
 	}
 
+	// Reserved stacks currently owned by a live OS thread. The exhaustion report
+	// uses it to show how full the pool is: the number is what tells a transient
+	// burst apart from a leak.
+	int slotsInUse()
+	{
+		int used = 0;
+
+		mutexLock(&nxPoolMutex);
+
+		for (auto& slot : nxStackSlots)
+			if (slot.mem && slot.owner && slot.owner != reinterpret_cast<void*>(~0ull))
+				++used;
+
+		mutexUnlock(&nxPoolMutex);
+
+		return used;
+	}
+
 	struct ThreadStartArgs
 	{
 		hx::thread::Thread_obj::CreateFunction job;
@@ -401,8 +419,20 @@ hx::thread::Thread hx::thread::Thread_obj::create(CreateFunction job)
 
 	if (!obj->native->ownsHandle)
 	{
-		// No reserved stack was available. Run the job on this thread so the
+		// No reserved stack was available: every slot is owned by a live thread,
+		// or threadCreate/threadStart failed. Run the job on this thread so the
 		// caller does not block forever on the semaphore below.
+		//
+		// Report every occurrence, not once: the count is what tells a transient
+		// burst apart from a leak. A job that never returns (a FixedThreadPool
+		// worker loop, for instance) blocks the caller here for good, so the
+		// message names that failure mode explicitly.
+		fprintf(stderr,
+			"[HxNXRuntime] thread #%d: no reserved stack available (%d/%d in use), "
+			"running the job on the calling thread. A job that never returns "
+			"(e.g. a FixedThreadPool worker loop) blocks this thread for good.\n",
+			obj->id, slotsInUse(), nxPoolSlots);
+
 		runInline(obj, job, semaphore);
 	}
 
@@ -572,16 +602,8 @@ hx::thread::ThreadImpl_obj::Native::Native(Thread_obj::CreateFunction _job, Thre
 		slot->owner = reinterpret_cast<void*>(~0ull); // never reuse this stack
 		mutexUnlock(&nxPoolMutex);
 	}
-	else if (!failReported.exchange(true))
-	{
-		fprintf(stderr, "[HxNXRuntime] no reserved thread stack is available\n");
-	}
-
-	// Every reserved stack is busy: let create() run the job on this thread.
-	static std::atomic_bool busyReported(false);
-
-	if (!busyReported.exchange(true))
-		fprintf(stderr, "[HxNXRuntime] running the job on the calling thread\n");
+	// No usable stack (the pool is exhausted, or threadCreate/threadStart failed
+	// above): create() runs the job on the calling thread and reports it there.
 
 	delete args;
 }

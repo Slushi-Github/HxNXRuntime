@@ -200,6 +200,18 @@ Three Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
 
   This replaces the original approach of relying on `thread_local` destructors, which do not run on Switch. There is no opt-out: the override is always applied on Switch.
 
+  **At most eight Haxe threads can be alive at once.** A reserved stack belongs
+  to its OS thread for as long as the thread exists, not only while it runs: a
+  worker blocked on an empty queue still owns a slot. Slots are reclaimed
+  lazily, on the next `Thread.create()`, when `svcWaitSynchronization` reports
+  the old thread finished. When every slot is busy, `Thread.create()` runs the
+  job on the calling thread and logs it on **every** occurrence, with the pool
+  occupancy. That fallback is only safe for short jobs: a body that never
+  returns (a `FixedThreadPool` worker loop, for instance) blocks the caller for
+  good. Code that builds a new `FixedThreadPool` on every call — Psych Engine's
+  `LoadingState._startPool()` does — orphans the previous workers and leaks
+  slots; reuse a single pool instead.
+
 `NXThreads.h` is force-included by the toolchain and its static anchor keeps the archive member in the link, because the `libsysbase` reference is weak.
 
 There is a fix on libhxcpp ([OpenFL/libhxcpp#502](https://github.com/openfl/libhxcpp/issues/502), [OpenFL/libhxcpp#503](https://github.com/openfl/libhxcpp/pull/503)) for prevent  `pthread_detach()` can throw an `ENOSYS` and then `std::system_error`, which is a crash, it just prints a warning instead of crashing, but not detach the thread. But even with that, it's work of this runtime of really detaching threads for prevent the leak, HxNXRuntime will still have their own change of `__syscall_thread_detach` to make it work and prevent the crashes when another thing that aren't by libhxcpp tries to detach a thread.
@@ -488,7 +500,7 @@ The project layout for details:
 | `xml/nx-files.xml` | Also selects hxcpp's POSIX semaphore implementation on Switch |
 | `cpp/nx/NXSocketRuntime.*` | Socket lifecycle and link anchor |
 | `cpp/nx/NXThreads.*` | `pthread_detach` hook and link anchor |
-| `cpp/hx/NXThreadImpl.cpp` | Reserved `.bss` thread-stack pool with libnx threads (no allocation at thread birth), explicit GC root removal, pool shutdown at exit |
+| `cpp/hx/NXThreadImpl.cpp` | Reserved `.bss` thread-stack pool with libnx threads (no allocation at thread birth), explicit GC root removal, pool shutdown at exit, per-occurrence exhaustion report |
 | `cpp/nx/NXPerformance.*` | `nx_perf_*` implementation and stubs |
 | `cpp/nx/NXCrash.*` | Native Crash report handler |
 | `cpp/nx/NXScreen.*` | Framebuffer text renderer shared by the crash and applet screens |
