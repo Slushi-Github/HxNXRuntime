@@ -130,6 +130,34 @@ already closed it, and it is safe to call more than once. Because nxlink
 `dup2()`s its socket onto `stdout`/`stderr`, those two descriptors are released
 too when they still point at the nxlink socket.
 
+## Root certificates (HTTPS)
+
+`sys.ssl.Socket` verifies the server against a CA chain, and Haxe caches that
+chain in `Socket.DEFAULT_CA` for the rest of the process. HxNXRuntime loads it
+from the console with libnx `sslGetCertificates` (`SslCaCertificateId_All`).
+
+The console's own store always wins. On some boots/firmwares libnx's own
+post-check rejects the output of `sslGetCertificates` with
+`LibnxError_ShouldNotHappen` (`0x6159`) before returning any entry. Firmware
+22.5.0 does this consistently, even after retrying with a much larger buffer.
+In that case the runtime reads the service output directly: it recovers the
+entry count from the terminator entry, treats already-converted pointers and
+raw offsets correctly, and checks every certificate against the buffer bounds
+before parsing it. Any root recovered this way is still used before the
+fallback, so a partial store is preferred over the bundle.
+
+`cpp/ssl/NXExtraCACerts.h` embeds the Mozilla CA bundle
+(https://curl.se/ca/cacert.pem, snapshot 2026-12-14, 113 roots) and the runtime
+parses it **only when the system store produced no usable root at all**.
+Verification stays enabled either way; the bundle only supplies the same public
+roots browsers trust.
+
+The `[HxNXRuntime/ssl]` lines on `nxlink` are printed only when the store has a
+problem (service error, size query failure, allocation failure, a rejected
+buffer, or no usable root), so a normal boot stays quiet. To refresh the
+bundle, download `https://curl.se/ca/cacert.pem` and regenerate
+`cpp/ssl/NXExtraCACerts.h` from its certificate blocks.
+
 ## Threads
 
 Three Switch-specific fixes are applied to the hxcpp/libstdc++ thread runtime:
@@ -508,8 +536,8 @@ The project layout for details:
 | `cpp/std/NX*.cpp` | NX implementations of File, Sys, Process and Socket |
 | `cpp/std_stubs/*.h` | Stubs for missing DevkitA64/libnx headers |
 | `cpp/NXDate.cpp` | NX Date implementation |
-| `cpp/ssl/NXSSL*` | SSL/mbedTLS integration and root certificates |
-| `cpp/ssl/NXExtraCACerts.h` | Extra root certificates |
+| `cpp/ssl/NXSSL*` | SSL/mbedTLS integration and root-certificate loading |
+| `cpp/ssl/NXExtraCACerts.h` | Mozilla CA bundle used only when the console store yields no usable root |
 | `cpp/cppia/NXSljit.h` | SLJIT configuration for Switch and allocator declarations |
 | `cpp/cppia/NXSljitAllocator.cpp` | Chunked SLJIT executable allocator on libnx `jit*` |
 | `cpp/mysql/NXPosixCompat.h` | POSIX symbols newlib hides in the mysql client (`strdup`, `MSG_NOSIGNAL`, `INADDR_NONE`, `gethostbyname_r`) |
